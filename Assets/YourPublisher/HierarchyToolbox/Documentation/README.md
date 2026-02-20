@@ -28,8 +28,11 @@ Batch rename selected GameObjects.
 | Start Index | First number for sequencing      |
 | Padding     | Number of digits (3 = 001)       |
 | Order       | Sibling order or selection order |
+| Preview     | Live old/new name preview list   |
+| Conflict Check | Detects same-parent name collisions |
 
 **Find & Replace:** Search and replace text in object names.
+You can block apply automatically when conflicts are detected.
 
 ### Cleanup Tab
 
@@ -93,6 +96,7 @@ A: No, this is an Editor-only tool.
 - Cleanup tab implemented: missing script scan and removal
 - Batch tab implemented: tag, layer, static flags, include-children support
 - Align tab implemented: world/local align + even distribution
+- Rename tab improved: live preview and conflict blocking
 - UI and documentation cleanup
 
 ### 1.0.0

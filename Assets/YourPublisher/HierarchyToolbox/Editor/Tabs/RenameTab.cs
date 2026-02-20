@@ -9,7 +9,7 @@ namespace YourPublisher.HierarchyToolbox
 {
     /// <summary>
     /// Tab for renaming GameObjects with various patterns and options.
-    /// Supports prefix, suffix, numbering, find/replace, and ordering modes.
+    /// Supports prefix, suffix, numbering, find/replace, ordering, and preview.
     /// </summary>
     public sealed class RenameTab
     {
@@ -19,8 +19,18 @@ namespace YourPublisher.HierarchyToolbox
             SelectionOrder = 1
         }
 
-        // UI State - cached to avoid allocations
+        private struct RenamePreviewItem
+        {
+            public GameObject GameObject;
+            public string CurrentName;
+            public string ProposedName;
+            public bool WillChange;
+            public bool HasConflict;
+        }
+
+        // UI state
         private Vector2 _scrollPosition;
+        private Vector2 _previewScrollPosition;
         private string _prefix = string.Empty;
         private string _suffix = string.Empty;
         private string _baseName = string.Empty;
@@ -30,14 +40,23 @@ namespace YourPublisher.HierarchyToolbox
         private string _findText = string.Empty;
         private string _replaceText = string.Empty;
         private OrderMode _orderMode = OrderMode.SiblingOrder;
+        private bool _showPreview = true;
+        private bool _hideUnchangedPreview;
+        private bool _blockOnConflicts = true;
 
         // Status feedback
         private string _lastStatusMessage = string.Empty;
         private MessageType _lastStatusType = MessageType.None;
         private double _statusClearTime;
 
-        // Reusable collections to avoid allocations
+        // Preview state
+        private int _previewChangeCount;
+        private int _previewConflictCount;
+
+        // Reusable collections
         private readonly List<GameObject> _sortedObjects = new List<GameObject>(64);
+        private readonly List<RenamePreviewItem> _previewItems = new List<RenamePreviewItem>(64);
+        private readonly Dictionary<int, string> _predictedNameById = new Dictionary<int, string>(64);
         private readonly StringBuilder _nameBuilder = new StringBuilder(256);
 
         // Cached padding format strings (D1 through D9)
@@ -72,10 +91,13 @@ namespace YourPublisher.HierarchyToolbox
             EditorGUILayout.Space(4);
 
             DrawOrderModeSection();
+            EditorGUILayout.Space(6);
+
+            RebuildPreview(selectionInfo);
+            DrawPreviewSection();
             EditorGUILayout.Space(8);
 
             DrawActionButtons(selectionInfo);
-
             DrawStatusMessage();
 
             EditorGUILayout.EndScrollView();
@@ -84,11 +106,11 @@ namespace YourPublisher.HierarchyToolbox
         private void DrawBaseNameSection()
         {
             EditorGUILayout.LabelField("Base Name", EditorStyles.miniBoldLabel);
-            
+
             _baseName = EditorGUILayout.TextField("New Name", _baseName);
-            
+
             EditorGUILayout.HelpBox(
-                "Leave empty to keep original names. If set, all selected objects will be renamed to this base name.",
+                "Leave empty to keep original names. If set, all selected objects will use this base name.",
                 MessageType.None);
         }
 
@@ -122,7 +144,6 @@ namespace YourPublisher.HierarchyToolbox
 
                 _padding = EditorGUILayout.IntSlider("Padding (Digits)", _padding, 1, 9);
 
-                // Preview
                 string paddingFormat = GetPaddingFormat(_padding);
                 string preview = _startIndex.ToString(paddingFormat);
                 EditorGUILayout.LabelField("Preview:", preview, EditorStyles.miniLabel);
@@ -153,23 +174,105 @@ namespace YourPublisher.HierarchyToolbox
             _orderMode = (OrderMode)EditorGUILayout.EnumPopup("Number Order", _orderMode);
 
             string orderHelp = _orderMode == OrderMode.SiblingOrder
-                ? "Objects are numbered by their sibling index in the hierarchy."
-                : "Objects are numbered in the order they were selected.";
-            
+                ? "Objects are numbered by sibling order in hierarchy."
+                : "Objects are numbered in selection order.";
+
             EditorGUILayout.HelpBox(orderHelp, MessageType.None);
+        }
+
+        private void DrawPreviewSection()
+        {
+            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            {
+                _showPreview = EditorGUILayout.Foldout(_showPreview, "Rename Preview", true);
+
+                EditorGUILayout.LabelField(
+                    $"Planned changes: {_previewChangeCount}/{_previewItems.Count}",
+                    EditorStyles.miniLabel);
+
+                _hideUnchangedPreview = EditorGUILayout.ToggleLeft("Hide unchanged rows", _hideUnchangedPreview);
+                _blockOnConflicts = EditorGUILayout.ToggleLeft("Block apply when conflicts exist", _blockOnConflicts);
+
+                if (_previewConflictCount > 0)
+                {
+                    EditorGUILayout.HelpBox(
+                        $"{_previewConflictCount} conflict(s) detected. Some names would collide under the same parent.",
+                        MessageType.Warning);
+                }
+
+                if (!_showPreview)
+                {
+                    return;
+                }
+
+                if (_previewItems.Count == 0)
+                {
+                    EditorGUILayout.LabelField("No preview items.", EditorStyles.miniLabel);
+                    return;
+                }
+
+                _previewScrollPosition = EditorGUILayout.BeginScrollView(
+                    _previewScrollPosition,
+                    GUILayout.MaxHeight(200));
+
+                int shownRows = 0;
+
+                for (int i = 0; i < _previewItems.Count; i++)
+                {
+                    RenamePreviewItem item = _previewItems[i];
+
+                    if (_hideUnchangedPreview && !item.WillChange)
+                    {
+                        continue;
+                    }
+
+                    shownRows++;
+
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        EditorGUILayout.ObjectField(item.GameObject, typeof(GameObject), true, GUILayout.Width(170));
+                        EditorGUILayout.LabelField(item.CurrentName, EditorStyles.miniLabel, GUILayout.Width(120));
+                        EditorGUILayout.LabelField("->", EditorStyles.miniLabel, GUILayout.Width(14));
+                        EditorGUILayout.LabelField(item.ProposedName, EditorStyles.label);
+
+                        if (item.HasConflict)
+                        {
+                            EditorGUILayout.LabelField("Conflict", EditorStyles.boldLabel, GUILayout.Width(60));
+                        }
+                        else if (!item.WillChange)
+                        {
+                            EditorGUILayout.LabelField("Same", EditorStyles.centeredGreyMiniLabel, GUILayout.Width(60));
+                        }
+                    }
+                }
+
+                if (shownRows == 0)
+                {
+                    EditorGUILayout.LabelField("All rows are unchanged.", EditorStyles.miniLabel);
+                }
+
+                EditorGUILayout.EndScrollView();
+            }
         }
 
         private void DrawActionButtons(SelectionInfo selectionInfo)
         {
-            EditorGUILayout.LabelField($"Will rename {selectionInfo.GameObjectCount} object(s)", EditorStyles.centeredGreyMiniLabel);
+            EditorGUILayout.LabelField(
+                $"Will rename {_previewChangeCount} object(s)",
+                EditorStyles.centeredGreyMiniLabel);
 
             EditorGUILayout.Space(4);
 
+            bool blockApply = _blockOnConflicts && _previewConflictCount > 0;
+
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (GUILayout.Button("Apply Rename", GUILayout.Height(28)))
+                using (new EditorGUI.DisabledScope(blockApply))
                 {
-                    ApplyRename(selectionInfo);
+                    if (GUILayout.Button("Apply Rename", GUILayout.Height(28)))
+                    {
+                        ApplyRename(selectionInfo);
+                    }
                 }
 
                 if (GUILayout.Button("Reset Fields", GUILayout.Height(28), GUILayout.Width(100)))
@@ -178,9 +281,15 @@ namespace YourPublisher.HierarchyToolbox
                 }
             }
 
+            if (blockApply)
+            {
+                EditorGUILayout.HelpBox(
+                    "Apply Rename is blocked because conflict detection is enabled.",
+                    MessageType.Warning);
+            }
+
             EditorGUILayout.Space(4);
 
-            // Separate Find & Replace button
             bool hasFindText = !string.IsNullOrEmpty(_findText);
             using (new EditorGUI.DisabledScope(!hasFindText))
             {
@@ -193,7 +302,6 @@ namespace YourPublisher.HierarchyToolbox
 
         private void DrawStatusMessage()
         {
-            // Clear status after timeout
             if (_lastStatusType != MessageType.None && EditorApplication.timeSinceStartup > _statusClearTime)
             {
                 _lastStatusMessage = string.Empty;
@@ -207,6 +315,139 @@ namespace YourPublisher.HierarchyToolbox
             }
         }
 
+        private void RebuildPreview(SelectionInfo selectionInfo)
+        {
+            _previewItems.Clear();
+            _predictedNameById.Clear();
+            _previewChangeCount = 0;
+            _previewConflictCount = 0;
+
+            if (!selectionInfo.HasSelection)
+            {
+                return;
+            }
+
+            GetSortedObjects(selectionInfo, _sortedObjects);
+            if (_sortedObjects.Count == 0)
+            {
+                return;
+            }
+
+            string paddingFormat = GetPaddingFormat(_padding);
+
+            for (int i = 0; i < _sortedObjects.Count; i++)
+            {
+                GameObject go = _sortedObjects[i];
+                if (go == null) continue;
+
+                string currentName = go.name;
+                string proposedName = BuildNewName(currentName, i, paddingFormat);
+                bool willChange = !string.Equals(currentName, proposedName, StringComparison.Ordinal);
+
+                if (willChange)
+                {
+                    _previewChangeCount++;
+                }
+
+                _previewItems.Add(new RenamePreviewItem
+                {
+                    GameObject = go,
+                    CurrentName = currentName,
+                    ProposedName = proposedName,
+                    WillChange = willChange,
+                    HasConflict = false
+                });
+
+                _predictedNameById[go.GetInstanceID()] = proposedName;
+            }
+
+            for (int i = 0; i < _previewItems.Count; i++)
+            {
+                RenamePreviewItem item = _previewItems[i];
+                if (!item.WillChange || item.GameObject == null)
+                {
+                    continue;
+                }
+
+                if (WouldConflictUnderParent(item.GameObject, item.ProposedName))
+                {
+                    item.HasConflict = true;
+                    _previewItems[i] = item;
+                    _previewConflictCount++;
+                }
+            }
+
+            _sortedObjects.Clear();
+        }
+
+        private bool WouldConflictUnderParent(GameObject source, string proposedName)
+        {
+            if (source == null || string.IsNullOrEmpty(proposedName))
+            {
+                return false;
+            }
+
+            Transform parent = source.transform.parent;
+            if (parent != null)
+            {
+                for (int i = 0; i < parent.childCount; i++)
+                {
+                    GameObject sibling = parent.GetChild(i).gameObject;
+                    if (sibling == source)
+                    {
+                        continue;
+                    }
+
+                    string siblingResultName = GetPredictedOrCurrentName(sibling);
+                    if (string.Equals(siblingResultName, proposedName, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            var scene = source.scene;
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                return false;
+            }
+
+            GameObject[] roots = scene.GetRootGameObjects();
+            for (int i = 0; i < roots.Length; i++)
+            {
+                GameObject root = roots[i];
+                if (root == null || root == source)
+                {
+                    continue;
+                }
+
+                string siblingResultName = GetPredictedOrCurrentName(root);
+                if (string.Equals(siblingResultName, proposedName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private string GetPredictedOrCurrentName(GameObject go)
+        {
+            if (go == null)
+            {
+                return string.Empty;
+            }
+
+            if (_predictedNameById.TryGetValue(go.GetInstanceID(), out string predictedName))
+            {
+                return predictedName;
+            }
+
+            return go.name;
+        }
+
         private void ApplyRename(SelectionInfo selectionInfo)
         {
             if (!selectionInfo.HasSelection)
@@ -215,35 +456,43 @@ namespace YourPublisher.HierarchyToolbox
                 return;
             }
 
-            // Get sorted objects based on order mode
-            GetSortedObjects(selectionInfo, _sortedObjects);
+            RebuildPreview(selectionInfo);
 
-            if (_sortedObjects.Count == 0)
+            if (_previewItems.Count == 0)
             {
                 SetStatus("No valid objects to rename.", MessageType.Warning);
                 return;
             }
 
-            // Record undo for all objects
-            GameObject[] objectsArray = _sortedObjects.ToArray();
-            Undo.RecordObjects(objectsArray, "Rename GameObjects");
+            if (_blockOnConflicts && _previewConflictCount > 0)
+            {
+                SetStatus("Rename blocked because conflicts were detected.", MessageType.Warning);
+                return;
+            }
+
+            _sortedObjects.Clear();
+            for (int i = 0; i < _previewItems.Count; i++)
+            {
+                if (_previewItems[i].GameObject != null)
+                {
+                    _sortedObjects.Add(_previewItems[i].GameObject);
+                }
+            }
+
+            Undo.RecordObjects(_sortedObjects.ToArray(), "Rename GameObjects");
 
             int renamedCount = 0;
-            string paddingFormat = GetPaddingFormat(_padding);
-
-            for (int i = 0; i < _sortedObjects.Count; i++)
+            for (int i = 0; i < _previewItems.Count; i++)
             {
-                GameObject go = _sortedObjects[i];
-                if (go == null) continue;
-
-                string newName = BuildNewName(go.name, i, paddingFormat);
-
-                if (!string.IsNullOrEmpty(newName) && newName != go.name)
+                RenamePreviewItem item = _previewItems[i];
+                if (!item.WillChange || item.GameObject == null)
                 {
-                    go.name = newName;
-                    EditorUtility.SetDirty(go);
-                    renamedCount++;
+                    continue;
                 }
+
+                item.GameObject.name = item.ProposedName;
+                EditorUtility.SetDirty(item.GameObject);
+                renamedCount++;
             }
 
             if (renamedCount > 0)
@@ -273,8 +522,6 @@ namespace YourPublisher.HierarchyToolbox
             }
 
             GameObject[] objects = selectionInfo.GameObjects;
-            
-            // Record undo
             Undo.RecordObjects(objects, "Find & Replace in Names");
 
             int replacedCount = 0;
@@ -285,19 +532,20 @@ namespace YourPublisher.HierarchyToolbox
                 if (go == null) continue;
 
                 string originalName = go.name;
-                
-                if (originalName.Contains(_findText))
+                if (!originalName.Contains(_findText))
                 {
-                    string newName = originalName.Replace(_findText, _replaceText ?? string.Empty);
-                    
-                    // Prevent empty names
-                    if (!string.IsNullOrEmpty(newName))
-                    {
-                        go.name = newName;
-                        EditorUtility.SetDirty(go);
-                        replacedCount++;
-                    }
+                    continue;
                 }
+
+                string newName = originalName.Replace(_findText, _replaceText ?? string.Empty);
+                if (string.IsNullOrEmpty(newName))
+                {
+                    continue;
+                }
+
+                go.name = newName;
+                EditorUtility.SetDirty(go);
+                replacedCount++;
             }
 
             if (replacedCount > 0)
@@ -314,13 +562,11 @@ namespace YourPublisher.HierarchyToolbox
         {
             _nameBuilder.Clear();
 
-            // Prefix
             if (!string.IsNullOrEmpty(_prefix))
             {
                 _nameBuilder.Append(_prefix);
             }
 
-            // Base name or original name
             if (!string.IsNullOrEmpty(_baseName))
             {
                 _nameBuilder.Append(_baseName);
@@ -330,14 +576,12 @@ namespace YourPublisher.HierarchyToolbox
                 _nameBuilder.Append(originalName);
             }
 
-            // Numbering
             if (_useNumbering)
             {
                 _nameBuilder.Append("_");
                 _nameBuilder.Append((_startIndex + index).ToString(paddingFormat));
             }
 
-            // Suffix
             if (!string.IsNullOrEmpty(_suffix))
             {
                 _nameBuilder.Append(_suffix);
@@ -345,13 +589,11 @@ namespace YourPublisher.HierarchyToolbox
 
             string result = _nameBuilder.ToString();
 
-            // Apply find/replace if set
             if (!string.IsNullOrEmpty(_findText) && result.Contains(_findText))
             {
                 result = result.Replace(_findText, _replaceText ?? string.Empty);
             }
 
-            // Ensure name is never empty
             if (string.IsNullOrEmpty(result))
             {
                 result = originalName;
@@ -365,9 +607,11 @@ namespace YourPublisher.HierarchyToolbox
             output.Clear();
 
             GameObject[] objects = selectionInfo.GameObjects;
-            if (objects == null || objects.Length == 0) return;
+            if (objects == null || objects.Length == 0)
+            {
+                return;
+            }
 
-            // Add all non-null objects
             for (int i = 0; i < objects.Length; i++)
             {
                 if (objects[i] != null)
@@ -376,15 +620,15 @@ namespace YourPublisher.HierarchyToolbox
                 }
             }
 
-            if (output.Count == 0) return;
+            if (output.Count == 0)
+            {
+                return;
+            }
 
-            // Sort based on mode
             if (_orderMode == OrderMode.SiblingOrder)
             {
-                // Sort by hierarchy depth first, then sibling index
                 output.Sort(CompareBySiblingOrder);
             }
-            // SelectionOrder: keep original order from Selection.gameObjects
         }
 
         private static int CompareBySiblingOrder(GameObject a, GameObject b)
@@ -393,26 +637,24 @@ namespace YourPublisher.HierarchyToolbox
             if (a == null) return 1;
             if (b == null) return -1;
 
-            // Get hierarchy depth
             int depthA = GetHierarchyDepth(a.transform);
             int depthB = GetHierarchyDepth(b.transform);
 
-            // First sort by parent (group siblings together)
             Transform parentA = a.transform.parent;
             Transform parentB = b.transform.parent;
 
             if (parentA != parentB)
             {
-                // Different parents - sort by depth, then by parent instance ID
                 if (depthA != depthB)
+                {
                     return depthA.CompareTo(depthB);
+                }
 
                 int parentIdA = parentA != null ? parentA.GetInstanceID() : 0;
                 int parentIdB = parentB != null ? parentB.GetInstanceID() : 0;
                 return parentIdA.CompareTo(parentIdB);
             }
 
-            // Same parent - sort by sibling index
             return a.transform.GetSiblingIndex().CompareTo(b.transform.GetSiblingIndex());
         }
 
@@ -424,6 +666,7 @@ namespace YourPublisher.HierarchyToolbox
                 depth++;
                 t = t.parent;
             }
+
             return depth;
         }
 
@@ -437,7 +680,7 @@ namespace YourPublisher.HierarchyToolbox
         {
             _lastStatusMessage = message;
             _lastStatusType = type;
-            _statusClearTime = EditorApplication.timeSinceStartup + 5.0; // Clear after 5 seconds
+            _statusClearTime = EditorApplication.timeSinceStartup + 5.0;
         }
 
         private void ResetFields()
@@ -451,6 +694,14 @@ namespace YourPublisher.HierarchyToolbox
             _findText = string.Empty;
             _replaceText = string.Empty;
             _orderMode = OrderMode.SiblingOrder;
+            _hideUnchangedPreview = false;
+            _blockOnConflicts = true;
+
+            _previewItems.Clear();
+            _predictedNameById.Clear();
+            _previewChangeCount = 0;
+            _previewConflictCount = 0;
+
             _lastStatusMessage = string.Empty;
             _lastStatusType = MessageType.None;
 
